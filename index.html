@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101318">
+<title>同時通訳</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="tabs" role="tablist">
+    <button class="tab active" data-mode="conv" role="tab">🗣 会話</button>
+    <button class="tab" data-mode="listen" role="tab">🎧 聞き取り</button>
+  </div>
+  <button id="openSettings" class="icon-btn" aria-label="設定">⚙</button>
+</header>
+
+<div id="status" class="status" hidden></div>
+
+<!-- 会話モード：上半分が相手側（向かい合わせ用に180度回転）、下半分が自分側 -->
+<main id="conv" class="mode">
+  <section class="side partner" id="partnerSide">
+    <div class="side-head">
+      <span class="lang-label" id="partnerLabel"></span>
+      <button class="icon-btn small" id="flipBtn" aria-label="向きを反転">⟲</button>
+    </div>
+    <div class="msgs" id="partnerMsgs"></div>
+    <button class="mic" data-side="partner"><span class="mic-ico">🎤</span><span class="mic-text" id="partnerMicText"></span></button>
+  </section>
+  <section class="side me" id="meSide">
+    <div class="side-head">
+      <span class="lang-label" id="meLabel"></span>
+      <button class="icon-btn small" id="swapBtn" aria-label="言語を入れ替え">⇅</button>
+    </div>
+    <div class="msgs" id="meMsgs"></div>
+    <button class="mic" data-side="me"><span class="mic-ico">🎤</span><span class="mic-text" id="meMicText"></span></button>
+  </section>
+</main>
+
+<!-- 聞き取りモード：講演・動画などを連続で翻訳 -->
+<main id="listen" class="mode" hidden>
+  <div class="listen-bar">
+    <select id="lsrc" aria-label="聞き取る言語"></select>
+    <button class="icon-btn small" id="lswap" aria-label="入れ替え">⇄</button>
+    <select id="ltgt" aria-label="翻訳先"></select>
+    <label class="toggle"><input type="checkbox" id="lttsChk"> 🔊</label>
+  </div>
+  <div class="lines" id="lines">
+    <p class="hint" id="listenHint">下のボタンを押すと、聞こえた音声を連続で翻訳します。<br>読み上げ（🔊）を使うときはイヤホン推奨です。</p>
+  </div>
+  <div class="live" id="live"></div>
+  <button id="listenBtn" class="big-btn">▶ 聞き取り開始</button>
+</main>
+
+<dialog id="settings">
+  <form method="dialog" class="settings-body">
+    <h2>設定</h2>
+    <label>自分の言語 <select id="meLang"></select></label>
+    <label>相手の言語 <select id="partnerLang"></select></label>
+    <label class="row"><input type="checkbox" id="ttsChk"> 会話モードで翻訳を読み上げる</label>
+    <label>読み上げの速さ <input type="range" id="rate" min="0.6" max="1.6" step="0.1"> <span id="rateVal"></span></label>
+    <label>文字の大きさ <input type="range" id="fontScale" min="0.8" max="1.8" step="0.1"></label>
+    <details>
+      <summary>翻訳の上限について</summary>
+      <p class="note">無料の翻訳サービス（MyMemory）を使っています。1日あたり約5,000文字まで無料です。
+      メールアドレスを入れると約50,000文字まで増えます（アドレスは翻訳サービスに送られます。入れなくても使えます）。</p>
+      <label>メールアドレス（任意）<input type="email" id="email" placeholder="未入力でOK" autocomplete="off"></label>
+      <p class="note">今日の翻訳文字数: <b id="usage">0</b></p>
+    </details>
+    <div class="btn-row">
+      <button type="button" id="copyLog">ログをコピー</button>
+      <button type="button" id="clearLog">ログを消去</button>
+    </div>
+    <button value="close" class="primary">閉じる</button>
+  </form>
+</dialog>
+
+<script src="app.js"></script>
+</body>
+</html>
