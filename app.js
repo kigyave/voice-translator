@@ -134,22 +134,76 @@ function speak(text, lang) {
 
 // ---------- 音声認識 ----------
 const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-function makeRec(lang, continuous) {
-  const r = new SR();
-  r.lang = L(lang).sr;
-  r.interimResults = true;
-  r.continuous = continuous;
-  r.maxAlternatives = 1;
-  return r;
-}
 function recErrorMessage(err) {
   return {
     'not-allowed': 'マイクが許可されていません。ブラウザの設定でマイクを許可してください',
     'service-not-allowed': '音声認識が使えません。Chromeで開いているか確認してください',
-    'network': '音声認識にはネット接続が必要です',
     'audio-capture': 'マイクが見つかりません',
     'language-not-supported': 'この言語の音声認識に対応していません',
-  }[err];
+  }[err] || '音声認識でエラーが起きました';
+}
+const FATAL_ERRORS = ['not-allowed', 'service-not-allowed', 'audio-capture', 'language-not-supported'];
+
+// 止めるまで聞き続ける音声認識。
+// 文が区切れるたびに onFinal、話している途中の文字は onInterim に渡す。
+// 無音などで途中で切れても自動で再開し、言いかけの言葉も捨てない。
+function createStream(lang, { onInterim, onFinal, onError, onStop }) {
+  let active = true;
+  let rec = null;
+  let stopped = false;
+  const finish = () => { if (!stopped) { stopped = true; onStop && onStop(); } };
+
+  function start() {
+    if (!active) return finish();
+    const r = new SR();
+    r.lang = L(lang).sr;
+    r.interimResults = true;
+    r.continuous = true;
+    r.maxAlternatives = 1;
+    rec = r;
+    let processed = 0;
+    let lastFinal = '';
+    let pending = '';
+
+    r.onresult = (e) => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const res = e.results[i];
+        const txt = res[0].transcript.trim();
+        if (res.isFinal) {
+          if (i < processed) continue;
+          processed = i + 1;
+          // Android版Chromeで前の文が重複して返ってくる不具合への対策
+          let t = txt;
+          if (lastFinal && t.startsWith(lastFinal)) t = t.slice(lastFinal.length).trim();
+          lastFinal = txt;
+          if (t) onFinal(t);
+        } else {
+          interim += res[0].transcript;
+        }
+      }
+      pending = interim.trim();
+      onInterim(pending);
+    };
+    r.onerror = (e) => {
+      if (FATAL_ERRORS.includes(e.error)) { active = false; onError(e.error); }
+    };
+    r.onend = () => {
+      // 確定しないまま切れた言葉も翻訳に回す
+      if (pending) { onFinal(pending); pending = ''; }
+      onInterim('');
+      if (active) setTimeout(start, 120);
+      else finish();
+    };
+    try { r.start(); } catch (_) { if (active) setTimeout(start, 500); else finish(); }
+  }
+  start();
+  return {
+    stop() {
+      active = false;
+      try { rec ? rec.stop() : finish(); } catch (_) { finish(); }
+    },
+  };
 }
 
 // 画面を消さない
@@ -162,8 +216,7 @@ async function keepAwake(on) {
 }
 
 // ---------- 会話モード ----------
-let convRec = null;
-let convSide = null;
+let conv = null; // { side, stream, liveEl, results: [Promise<翻訳文>] }
 
 function bubble(side, cls, text) {
   const box = $(side + 'Msgs');
@@ -178,76 +231,77 @@ const scrollDown = (side) => { const b = $(side + 'Msgs'); b.scrollTop = b.scrol
 
 function setMicUI() {
   document.querySelectorAll('.mic').forEach((b) => {
-    const on = convRec && convSide === b.dataset.side;
-    b.classList.toggle('rec', !!on);
+    b.classList.toggle('rec', !!(conv && conv.side === b.dataset.side));
   });
-  $('meMicText').textContent = convSide === 'me' && convRec ? '聞いています…（タップで終了）' : `${L(settings.me).name}で話す`;
-  $('partnerMicText').textContent = convSide === 'partner' && convRec ? 'Listening… (tap to stop)' : `Speak ${L(settings.partner).name}`;
+  $('meMicText').textContent = conv && conv.side === 'me' ? '聞いています…（タップで終了）' : `${L(settings.me).name}で話す`;
+  $('partnerMicText').textContent = conv && conv.side === 'partner' ? 'Listening… (tap when done)' : `Speak ${L(settings.partner).name}`;
+}
+
+function stopConv() {
+  if (!conv) return;
+  const c = conv;
+  conv = null;
+  c.stream.stop();
+  setMicUI();
+  if (!listening) keepAwake(false);
 }
 
 function startConv(side) {
   if (!SR) return showStatus('このブラウザは音声認識に対応していません。Chromeで開いてください', 0);
-  if (convRec) {
-    const wasSame = convSide === side;
-    convRec.stop();
-    if (wasSame) return;
+  if (conv) {
+    const same = conv.side === side;
+    stopConv();
+    if (same) return;
   }
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   const other = side === 'me' ? 'partner' : 'me';
   const from = side === 'me' ? settings.me : settings.partner;
   const to = side === 'me' ? settings.partner : settings.me;
 
-  const r = makeRec(from, false);
-  convRec = r;
-  convSide = side;
+  const c = { side, liveEl: null, results: [] };
+  c.stream = createStream(from, {
+    onInterim(text) {
+      if (!text) { if (c.liveEl) { c.liveEl.remove(); c.liveEl = null; } return; }
+      if (!c.liveEl) c.liveEl = bubble(side, 'self live', text);
+      else { c.liveEl.textContent = text; scrollDown(side); }
+    },
+    onFinal(text) {
+      bubble(side, 'self', text);
+      if (c.liveEl) $(side + 'Msgs').appendChild(c.liveEl); // 話し中の表示は常に一番下
+      const tEl = bubble(other, 'other', '…');
+      c.results.push(translate(text, from, to).then((t) => {
+        tEl.textContent = t;
+        scrollDown(other);
+        logEntries.push({ time: new Date(), from, to, orig: text, trans: t });
+        return t;
+      }).catch((err) => {
+        tEl.textContent = '⚠ ' + err.message;
+        tEl.classList.add('err');
+        return '';
+      }));
+    },
+    onError(err) {
+      showStatus(recErrorMessage(err), 0);
+      if (conv === c) stopConv();
+    },
+    async onStop() {
+      // 話し終わってからまとめて読み上げる（マイクが読み上げ音声を拾わないように）
+      if (!settings.tts) return;
+      for (const p of c.results) {
+        const t = await p;
+        if (conv) return; // 次の人が話し始めたら読み上げない
+        if (t) speak(t, to);
+      }
+    },
+  });
+  conv = c;
   setMicUI();
   keepAwake(true);
-
-  let finalText = '';
-  let liveEl = null;
-
-  r.onresult = (e) => {
-    let interim = '';
-    finalText = '';
-    for (let i = 0; i < e.results.length; i++) {
-      const res = e.results[i];
-      if (res.isFinal) finalText += res[0].transcript;
-      else interim += res[0].transcript;
-    }
-    const shown = (finalText + interim).trim();
-    if (!shown) return;
-    if (!liveEl) liveEl = bubble(side, 'self live', shown);
-    else { liveEl.textContent = shown; scrollDown(side); }
-  };
-  r.onerror = (e) => {
-    const m = recErrorMessage(e.error);
-    if (m) showStatus(m, 0);
-  };
-  r.onend = async () => {
-    if (convRec === r) { convRec = null; convSide = null; }
-    setMicUI();
-    const text = finalText.trim() || (liveEl ? liveEl.textContent.trim() : '');
-    if (!text) { if (liveEl) liveEl.remove(); return; }
-    liveEl.textContent = text;
-    liveEl.classList.remove('live');
-    const tEl = bubble(other, 'other', '…');
-    try {
-      const t = await translate(text, from, to);
-      tEl.textContent = t;
-      scrollDown(other);
-      logEntries.push({ time: new Date(), from, to, orig: text, trans: t });
-      if (settings.tts) speak(t, to);
-    } catch (err) {
-      tEl.textContent = '⚠ ' + err.message;
-      tEl.classList.add('err');
-    }
-  };
-  try { r.start(); } catch (err) { convRec = null; setMicUI(); showStatus('音声認識を開始できませんでした'); }
 }
 
 // ---------- 聞き取りモード ----------
 let listening = false;
-let lRec = null;
+let lStream = null;
 
 function addLine(orig) {
   $('listenHint').hidden = true;
@@ -271,58 +325,25 @@ function addLine(orig) {
   });
 }
 
-function listenLoop() {
-  if (!listening) return;
-  const r = makeRec(settings.lsrc, true);
-  lRec = r;
-  let processed = 0;
-  let lastFinal = '';
-
-  r.onresult = (e) => {
-    let interim = '';
-    for (let i = e.resultIndex; i < e.results.length; i++) {
-      const res = e.results[i];
-      const txt = res[0].transcript.trim();
-      if (res.isFinal) {
-        if (i < processed) continue;
-        processed = i + 1;
-        // Android版Chromeで前の文が重複して返ってくる不具合への対策
-        let t = txt;
-        if (lastFinal && t.startsWith(lastFinal)) t = t.slice(lastFinal.length).trim();
-        lastFinal = txt;
-        if (t) addLine(t);
-      } else {
-        interim += res[0].transcript;
-      }
-    }
-    $('live').textContent = interim;
-  };
-  r.onerror = (e) => {
-    const m = recErrorMessage(e.error);
-    if (m && e.error !== 'network') { showStatus(m, 0); stopListen(); }
-  };
-  r.onend = () => {
-    $('live').textContent = '';
-    if (listening) setTimeout(listenLoop, 150); // 無音で止まったら自動で再開
-  };
-  try { r.start(); } catch (_) { if (listening) setTimeout(listenLoop, 500); }
-}
-
 function startListen() {
   if (!SR) return showStatus('このブラウザは音声認識に対応していません。Chromeで開いてください', 0);
   listening = true;
   $('listenBtn').textContent = '■ 停止';
   $('listenBtn').classList.add('rec');
   keepAwake(true);
-  listenLoop();
+  lStream = createStream(settings.lsrc, {
+    onInterim: (t) => { $('live').textContent = t; },
+    onFinal: addLine,
+    onError: (err) => { showStatus(recErrorMessage(err), 0); stopListen(); },
+  });
 }
 function stopListen() {
   listening = false;
-  if (lRec) { try { lRec.stop(); } catch (_) {} lRec = null; }
+  if (lStream) { lStream.stop(); lStream = null; }
   $('listenBtn').textContent = '▶ 聞き取り開始';
   $('listenBtn').classList.remove('rec');
   $('live').textContent = '';
-  keepAwake(false);
+  if (!conv) keepAwake(false);
 }
 
 // ---------- 画面の初期化 ----------
@@ -344,8 +365,8 @@ function switchMode(mode) {
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.dataset.mode === mode));
   $('conv').hidden = mode !== 'conv';
   $('listen').hidden = mode !== 'listen';
-  if (mode !== 'listen') stopListen();
-  if (mode !== 'conv' && convRec) convRec.stop();
+  if (mode !== 'listen' && listening) stopListen();
+  if (mode !== 'conv') stopConv();
   localStorage.setItem('vt-mode', mode);
 }
 
@@ -367,24 +388,26 @@ function init() {
 
   $('flipBtn').onclick = () => { settings.flipped = !settings.flipped; save(); applySettings(); };
   $('swapBtn').onclick = () => {
+    stopConv();
     [settings.me, settings.partner] = [settings.partner, settings.me];
     $('meLang').value = settings.me; $('partnerLang').value = settings.partner;
     save(); applySettings();
   };
+  const restartListen = () => { if (listening) { stopListen(); startListen(); } };
   $('lswap').onclick = () => {
     [settings.lsrc, settings.ltgt] = [settings.ltgt, settings.lsrc];
     $('lsrc').value = settings.lsrc; $('ltgt').value = settings.ltgt;
     save();
-    if (listening) { stopListen(); startListen(); }
+    restartListen();
   };
-  $('lsrc').onchange = (e) => { settings.lsrc = e.target.value; save(); if (listening) { stopListen(); startListen(); } };
+  $('lsrc').onchange = (e) => { settings.lsrc = e.target.value; save(); restartListen(); };
   $('ltgt').onchange = (e) => { settings.ltgt = e.target.value; save(); };
   $('lttsChk').onchange = (e) => { settings.ltts = e.target.checked; save(); if (!e.target.checked) speechSynthesis.cancel(); };
   $('listenBtn').onclick = () => (listening ? stopListen() : startListen());
 
   $('openSettings').onclick = () => $('settings').showModal();
-  $('meLang').onchange = (e) => { settings.me = e.target.value; save(); applySettings(); };
-  $('partnerLang').onchange = (e) => { settings.partner = e.target.value; save(); applySettings(); };
+  $('meLang').onchange = (e) => { stopConv(); settings.me = e.target.value; save(); applySettings(); };
+  $('partnerLang').onchange = (e) => { stopConv(); settings.partner = e.target.value; save(); applySettings(); };
   $('ttsChk').onchange = (e) => { settings.tts = e.target.checked; save(); };
   $('rate').oninput = (e) => { settings.rate = parseFloat(e.target.value); save(); applySettings(); };
   $('fontScale').oninput = (e) => { settings.fontScale = parseFloat(e.target.value); save(); applySettings(); };
@@ -405,7 +428,7 @@ function init() {
   };
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && (listening || convRec)) keepAwake(true);
+    if (document.visibilityState === 'visible' && (listening || conv)) keepAwake(true);
   });
 
   switchMode(localStorage.getItem('vt-mode') || 'conv');
